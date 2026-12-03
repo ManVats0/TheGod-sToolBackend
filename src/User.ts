@@ -6,6 +6,11 @@ const userSchema = new mongoose.Schema({
   email: { type: String, required: true, unique: true, lowercase: true, trim: true },
   password: { type: String, default: null },
   googleId: { type: String, default: null },
+  // Mobile number in international format (E.164, e.g. +919876543210). Another way to sign in to this SAME account.
+  phone: { type: String, default: undefined },
+  phoneVerified: { type: Boolean, default: false },
+  // True for new accounts made without a number (Google sign-up). The app asks them to add one.
+  phoneRequired: { type: Boolean, default: false },
   name: { type: String, default: null },
   resetToken: { type: String, default: null },
   resetTokenExpiry: { type: Date, default: null },
@@ -34,5 +39,8 @@ const userSchema = new mongoose.Schema({
     default: [],
   },
 })
+
+// Unique only when a number is set, so email-only users (no phone) never clash.
+userSchema.index({ phone: 1 }, { unique: true, partialFilterExpression: { phone: { $type: 'string' } } })
 
 export default mongoose.model('User', userSchema)
