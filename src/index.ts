@@ -17,6 +17,7 @@ import dotenv from 'dotenv'
 import Razorpay from 'razorpay'
 import crypto from 'crypto'
 import User from './User'
+import { normalizePhone, createAndSendOtp, checkOtp } from './phone'
 // import Organization from './Organization' // NEW
 import { OAuth2Client } from 'google-auth-library'
 import rateLimit from 'express-rate-limit'
@@ -78,7 +79,18 @@ const authLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Too many attempts. Please try again in a few minutes.' },
 })
-app.use(['/api/login', '/api/register', '/api/reset-password', '/api/google'], authLimiter)
+app.use(['/api/login', '/api/login-phone', '/api/register', '/api/reset-password', '/api/google', '/api/phone/verify', '/api/phone/add-verify'], authLimiter)
+
+// Limits SMS: every request counts (each one costs money), per number and per IP.
+const smsLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 6,
+  keyGenerator: req => 'ip:' + req.ip,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Too many codes requested. Please try again later.' },
+})
+app.use('/api/phone/send', smsLimiter)
 
 // Limits reset emails per address (stops email-bombing someone). Always "succeeds", so it counts all requests.
 const forgotLimiter = rateLimit({
@@ -327,13 +339,23 @@ app.post('/api/register', async (req, res) => {
     const exists = await User.findOne({ email })
     if (exists) return res.status(400).json({ error: 'Email already registered' })
 
+    // Mobile number: the person must have verified it with a code first (see /api/phone/send + /api/phone/verify).
+    let phone: string | undefined
+    if (req.body.phoneProof) {
+      phone = readPhoneProof(req.body.phoneProof, 'register') || undefined
+      if (!phone) return res.status(400).json({ error: 'Your mobile verification expired. Please verify the number again.' })
+      if (await User.exists({ phone })) return res.status(400).json({ error: 'This mobile number is already used by another account' })
+    } else if (process.env.REQUIRE_PHONE_ON_SIGNUP !== 'false') {
+      return res.status(400).json({ error: 'Please verify your mobile number' })
+    }
+
     const hashed = await bcrypt.hash(password, 10)
-    const user = await User.create({ email, password: hashed })
+    const user = await User.create({ email, password: hashed, ...(phone ? { phone, phoneVerified: true } : {}) })
     await ensureOrganization(user) // NEW
 
     const { token, error } = await issueSessionAndToken(user, req.headers['user-agent'] || 'Unknown device')
     if (error) return res.status(429).json({ error })
-    res.json({ token, email: user.email })
+    res.json({ token, email: user.email, needsPhone: !!(user as any).phoneRequired && !(user as any).phone })
   } catch (err) {
     res.status(500).json({ error: 'Server error' })
   }
@@ -360,7 +382,7 @@ app.post('/api/login', async (req, res) => {
 
     const { token, error } = await issueSessionAndToken(user, req.headers['user-agent'] || 'Unknown device')
     if (error) return res.status(429).json({ error })
-    res.json({ token, email: user.email })
+    res.json({ token, email: user.email, needsPhone: !!(user as any).phoneRequired && !(user as any).phone })
   } catch (err) {
     res.status(500).json({ error: 'Server error' })
   }
@@ -387,7 +409,7 @@ app.post('/api/google', async (req, res) => {
 
     const user = await User.findOneAndUpdate(
       { email: payload.email },
-      { $set: { googleId: payload.sub, name: payload.name } },
+      { $set: { googleId: payload.sub, name: payload.name }, $setOnInsert: { phoneRequired: true } },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     )
 
@@ -401,7 +423,7 @@ app.post('/api/google', async (req, res) => {
 
     const { token, error } = await issueSessionAndToken(user, req.headers['user-agent'] || 'Unknown device')
     if (error) return res.status(429).json({ error })
-    res.json({ token, email: user.email })
+    res.json({ token, email: user.email, needsPhone: !!(user as any).phoneRequired && !(user as any).phone })
   } catch (err) {
     console.error('🔴 Google route error:', err)
     res.status(500).json({ error: 'Server error' })
@@ -433,7 +455,7 @@ app.get('/api/google/callback', async (req, res) => {
 
     const user = await User.findOneAndUpdate(
       { email: payload.email },
-      { $set: { googleId: payload.sub, name: payload.name } },
+      { $set: { googleId: payload.sub, name: payload.name }, $setOnInsert: { phoneRequired: true } },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     )
 
@@ -449,6 +471,104 @@ app.get('/api/google/callback', async (req, res) => {
     console.error('🔴 Google OAuth callback error:', err)
     res.redirect(`${process.env.FRONTEND_URL}/?googleError=server_error`)
   }
+})
+
+// ── Mobile number: verify, sign in with it, add it later ────────────────────
+// A mobile number is only another way into the SAME account. Signing in with it never creates a new
+// account, and it uses the same plan, credits, team and device limit as signing in with email.
+const PHONE_PROOF_TTL = '15m'
+const makePhoneProof = (phone: string, purpose: string) => jwt.sign({ phone, purpose, kind: 'phoneProof' }, JWT_SECRET, { expiresIn: PHONE_PROOF_TTL })
+function readPhoneProof(token: any, purpose: string): string | null {
+  try {
+    const d: any = jwt.verify(String(token), JWT_SECRET)
+    return d.kind === 'phoneProof' && d.purpose === purpose && typeof d.phone === 'string' ? d.phone : null
+  } catch {
+    return null
+  }
+}
+const maskPhone = (p?: string | null) => (p ? p.slice(0, 3) + '•'.repeat(Math.max(p.length - 6, 2)) + p.slice(-3) : null)
+
+// Sends a code. purpose: 'register' (before sign-up), 'login' (sign in with number), 'add' (signed in, adding a number).
+app.post('/api/phone/send', async (req, res) => {
+  try {
+    const purpose = req.body.purpose
+    if (!['register', 'login', 'add'].includes(purpose)) return res.status(400).json({ error: 'Invalid request' })
+    const phone = normalizePhone(req.body.phone, req.body.country)
+    if (!phone) return res.status(400).json({ error: 'Enter a valid mobile number with country code' })
+
+    if (purpose === 'login') {
+      // Same answer whether or not a number is registered (prevents guessing who has an account).
+      const user = await User.findOne({ phone, phoneVerified: true })
+      if (user) await createAndSendOtp(phone, 'login', String(user._id))
+      return res.json({ sent: true })
+    }
+
+    let userId: string | undefined
+    if (purpose === 'add') {
+      const decoded = await authenticate(req)
+      if (!decoded) return res.status(401).json({ error: 'Unauthorized' })
+      userId = decoded.userId
+    }
+    const other = await User.findOne({ phone })
+    if (other && String(other._id) !== userId) return res.status(400).json({ error: 'This mobile number is already used by another account' })
+    const ok = await createAndSendOtp(phone, purpose, userId)
+    if (!ok) return res.status(429).json({ error: 'Please wait a moment before asking for another code' })
+    res.json({ sent: true })
+  } catch (err) {
+    console.error('phone send error:', err)
+    res.status(500).json({ error: 'Could not send the code. Please try again.' })
+  }
+})
+
+// Before sign-up: checks the code and returns a short-lived proof to attach to /api/register.
+app.post('/api/phone/verify', async (req, res) => {
+  const phone = normalizePhone(req.body.phone, req.body.country)
+  if (!phone || !(await checkOtp(phone, 'register', req.body.code))) return res.status(400).json({ error: 'Wrong or expired code' })
+  res.json({ phoneProof: makePhoneProof(phone, 'register'), phone })
+})
+
+// Sign in with a mobile number + code. The account must already have this number.
+app.post('/api/login-phone', async (req, res) => {
+  try {
+    const phone = normalizePhone(req.body.phone, req.body.country)
+    const genericFail = () => res.status(400).json({ error: 'Wrong or expired code' })
+    if (!phone) return genericFail()
+    const user = await User.findOne({ phone, phoneVerified: true })
+    if (!user || !(await checkOtp(phone, 'login', req.body.code, String(user._id)))) return genericFail()
+
+    if (req.body.forceLogout) await evictOldestSession(user._id)
+    const { token, error } = await issueSessionAndToken(user, req.headers['user-agent'] || 'Unknown device')
+    if (error) return res.status(429).json({ error })
+    res.json({ token, email: user.email, needsPhone: false })
+  } catch (err) {
+    res.status(500).json({ error: 'Server error' })
+  }
+})
+
+// Signed in: add or change the mobile number (the code is sent to the NEW number).
+app.post('/api/phone/add-verify', async (req, res) => {
+  try {
+    const decoded = await authenticate(req)
+    if (!decoded) return res.status(401).json({ error: 'Unauthorized' })
+    const phone = normalizePhone(req.body.phone, req.body.country)
+    if (!phone || !(await checkOtp(phone, 'add', req.body.code, decoded.userId))) return res.status(400).json({ error: 'Wrong or expired code' })
+    try {
+      await User.updateOne({ _id: decoded.userId }, { $set: { phone, phoneVerified: true, phoneRequired: false } })
+    } catch (e: any) {
+      if (e?.code === 11000) return res.status(400).json({ error: 'This mobile number is already used by another account' })
+      throw e
+    }
+    res.json({ phone: maskPhone(phone) })
+  } catch (err) {
+    res.status(500).json({ error: 'Server error' })
+  }
+})
+
+app.get('/api/phone', async (req, res) => {
+  const decoded = await authenticate(req)
+  if (!decoded) return res.status(401).json({ error: 'Unauthorized' })
+  const u: any = await User.findById(decoded.userId, { phone: 1, phoneRequired: 1 })
+  res.json({ phone: maskPhone(u?.phone), needsPhone: !!u?.phoneRequired && !u?.phone })
 })
 
 app.post('/api/forgot-password', async (req, res) => {
