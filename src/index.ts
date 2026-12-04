@@ -68,6 +68,18 @@ app.post('/api/webhook/razorpay', express.raw({ type: 'application/json' }), asy
 
 app.use(express.json())
 
+// General speed limit for every API call, per IP. Generous, so normal people and offices sharing one IP are
+// never blocked; it only stops bots and scrapers hammering the service.
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 300,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  skip: req => req.path === '/api/health',
+  message: { error: 'Too many requests. Please slow down and try again in a minute.' },
+})
+app.use('/api', apiLimiter)
+
 // Brute-force protection. Only FAILED attempts (status >= 400) count, so normal users are never
 // blocked even if many of them share one IP address behind a proxy.
 const authLimiter = rateLimit({
