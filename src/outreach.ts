@@ -1,12 +1,12 @@
 // Outreach: the two emails we send by hand to trial users, built per person.
 // Plain facts only (no card was taken, free plan limits, credits never expire). Sent from the admin page.
 
-export type OutreachTemplate = 'checkin' | 'ending'
+export type OutreachTemplate = 'welcome' | 'checkin' | 'ending'
 
 const esc = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
-export const OUTREACH_TEMPLATES: OutreachTemplate[] = ['checkin', 'ending']
+export const OUTREACH_TEMPLATES: OutreachTemplate[] = ['welcome', 'checkin', 'ending']
 
 function firstName(name?: string | null): string {
   const n = (name || '').trim().split(/\s+/)[0] || ''
@@ -37,11 +37,45 @@ const BOX_CLOSE = '</td></tr></table></td></tr>'
 
 export function buildOutreach(
   template: OutreachTemplate,
-  opts: { name?: string | null; daysLeft?: number | null },
+  opts: { name?: string | null; daysLeft?: number | null; trialEnds?: string },
 ): { subject: string; html: string; text: string } {
   const fn = firstName(opts.name)
   const hello = fn ? `Hello ${esc(fn)},` : 'Hello,'
   const helloText = fn ? `Hello ${fn},` : 'Hello,'
+
+  if (template === 'welcome') {
+    const until = opts.trialEnds ? opts.trialEnds : ''
+    const inner = `
+<tr><td style="${P}">
+<p style="margin:0 0 16px 0;">${hello}</p>
+<p style="margin:0 0 16px 0;">Welcome to The God's Tool. Your trial is active${until ? ` until <strong>${esc(until)}</strong>` : ''}, with every feature unlocked. No card was needed and none will be asked for.</p>
+<p style="margin:0 0 8px 0;font-weight:bold;">The quickest way to see if it works for you is one real file:</p>
+</td></tr>
+${BOX_OPEN}<ol style="margin:0;padding-left:20px;"><li style="margin-bottom:8px;"><strong>Add a file.</strong> A CSV, a Google Sheet, or a database you already use. A bank statement PDF works too.</li><li style="margin-bottom:8px;"><strong>Read the problem report.</strong> It lists blanks, duplicates, odd values and mixed formats before anything changes.</li><li><strong>Fix it in plain English.</strong> Type what you want, such as "make every date YYYY-MM-DD", check the result, then save it as a pipeline to run again on next week's file.</li></ol>${BOX_CLOSE}
+<tr><td align="center" style="padding:22px 28px 6px 28px;">${btn('https://app.thegodstool.com', 'Clean your first file')}</td></tr>
+<tr><td style="padding:18px 28px 6px 28px;font-size:15px;line-height:1.6;color:#4a4560;">
+<p style="margin:0 0 12px 0;">About your data: in the default Private Mode, the AI sees your instruction, the column names and a structural summary, never your actual rows.</p>
+<p style="margin:0;">Stuck, or not sure it fits your file? Reply to this email and tell us what you are cleaning. A person reads it.</p></td></tr>`
+    const text = `${helloText}
+
+Welcome to The God's Tool. Your trial is active${until ? ` until ${until}` : ''}, with every feature unlocked. No card was needed and none will be asked for.
+
+The quickest way to see if it works for you is one real file:
+1. Add a file: a CSV, a Google Sheet, a database, or a bank statement PDF.
+2. Read the problem report. It lists blanks, duplicates, odd values and mixed formats before anything changes.
+3. Fix it in plain English. Type what you want, such as "make every date YYYY-MM-DD", check the result, then save it as a pipeline to run again on next week's file.
+
+Start here: https://app.thegodstool.com
+
+About your data: in the default Private Mode, the AI sees your instruction, the column names and a structural summary, never your actual rows.
+
+Stuck, or not sure it fits your file? Reply to this email and tell us what you are cleaning.
+
+Kind regards,
+The God's Tool Team
+thegodstool.com`
+    return { subject: "Welcome to The God's Tool: clean your first file", html: shell('Welcome', inner), text }
+  }
 
   if (template === 'checkin') {
     const inner = `
@@ -107,4 +141,60 @@ Kind regards,
 The God's Tool Team
 thegodstool.com`
   return { subject: "Your The God's Tool trial ends soon: what happens next", html: shell('Trial ending', inner), text }
+}
+
+
+// ── When each email is due, and why one is skipped ──────────────────────────
+// All times are worked out here so the admin page and the sender always agree.
+export type OutreachState = 'sent' | 'scheduled' | 'due' | 'paused' | 'skipped'
+export type OutreachStatus = { state: OutreachState; at?: Date; reason?: string }
+
+const MIN = 60 * 1000
+const DAY = 24 * 60 * MIN
+const IST = 330 * MIN
+// Check-in and trial-ending emails go out between 09:00 and 19:00 Indian time; the welcome email goes straight away.
+function inWindow(d: Date): Date {
+  const ist = new Date(d.getTime() + IST)
+  const h = ist.getUTCHours()
+  if (h >= 9 && h < 19) return d
+  const day = new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate() + (h >= 19 ? 1 : 0), 10, 0, 0))
+  return new Date(day.getTime() - IST)
+}
+
+export function dueAt(template: OutreachTemplate, u: { createdAt?: Date | string | null; planExpiresAt?: Date | string | null }): Date | null {
+  const created = u.createdAt ? new Date(u.createdAt) : null
+  const expires = u.planExpiresAt ? new Date(u.planExpiresAt) : null
+  if (template === 'welcome') return created ? new Date(created.getTime() + 5 * MIN) : null
+  if (template === 'checkin') return created ? inWindow(new Date(created.getTime() + 2 * DAY)) : null
+  return expires ? inWindow(new Date(expires.getTime() - 3 * DAY)) : null
+}
+
+export function outreachStatus(
+  template: OutreachTemplate,
+  u: any,
+  settings: { enabled: boolean; startedAt?: Date | string | null },
+  now: Date = new Date(),
+  isAdmin = false,
+): OutreachStatus {
+  const sent = (u.outreach || []).find((o: any) => o.template === template)
+  if (sent) return { state: 'sent', at: new Date(sent.sentAt) }
+  if (isAdmin) return { state: 'skipped', reason: 'Admin account' }
+  if (u.outreachOptOut) return { state: 'skipped', reason: 'Opted out' }
+  if (u.razorpaySubscriptionId || !['trial'].includes(u.plan)) return { state: 'skipped', reason: u.plan === 'none' ? 'On the free plan, no active trial' : 'Has a paid plan' }
+  const expires = u.planExpiresAt ? new Date(u.planExpiresAt) : null
+  if (expires && expires.getTime() < now.getTime()) return { state: 'skipped', reason: 'Trial already ended' }
+  const at = dueAt(template, u)
+  if (!at) return { state: 'skipped', reason: 'No date to schedule from' }
+  if ((u.outreachFailures || 0) >= 3) return { state: 'skipped', reason: 'Sending failed 3 times' }
+  if (template === 'welcome') {
+    const started = settings.startedAt ? new Date(settings.startedAt) : null
+    if (started && new Date(u.createdAt).getTime() < started.getTime()) return { state: 'skipped', reason: 'Signed up before automation was switched on' }
+    if (!started && !settings.enabled) {
+      /* shown as paused below */
+    }
+    if (now.getTime() > at.getTime() + 2 * DAY) return { state: 'skipped', reason: 'Too late for a welcome email' }
+  }
+  if (template === 'checkin' && now.getTime() > at.getTime() + 5 * DAY) return { state: 'skipped', reason: 'Too late for a check-in' }
+  if (!settings.enabled) return { state: 'paused', at, reason: 'Automatic sending is off' }
+  return now.getTime() >= at.getTime() ? { state: 'due', at } : { state: 'scheduled', at }
 }

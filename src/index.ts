@@ -17,7 +17,7 @@ import dotenv from 'dotenv'
 import Razorpay from 'razorpay'
 import crypto from 'crypto'
 import User from './User'
-import { buildOutreach, OUTREACH_TEMPLATES, OutreachTemplate } from './outreach'
+import { buildOutreach, OUTREACH_TEMPLATES, OutreachTemplate, outreachStatus } from './outreach'
 // import Organization from './Organization' // NEW
 import { OAuth2Client } from 'google-auth-library'
 import rateLimit from 'express-rate-limit'
@@ -1188,52 +1188,32 @@ async function requireAdmin(req: express.Request, res: express.Response): Promis
   return true
 }
 
-app.get('/api/admin/outreach/users', async (req, res) => {
-  if (!(await requireAdmin(req, res))) return
-  const users: any[] = await User.find(
-    { plan: { $in: ['trial', 'none'] }, razorpaySubscriptionId: null },
-    { email: 1, name: 1, plan: 1, planExpiresAt: 1, createdAt: 1, sessions: 1, outreach: 1, credits: 1 },
-  )
-    .sort({ createdAt: -1 })
-    .limit(200)
-    .lean()
-  const now = Date.now()
-  res.json({
-    users: users
-      .filter(u => !isAdminEmail(u.email))
-      .map(u => ({
-        email: u.email,
-        name: u.name || '',
-        plan: u.plan,
-        createdAt: u.createdAt,
-        planExpiresAt: u.planExpiresAt || null,
-        daysLeft: u.planExpiresAt ? Math.max(0, Math.ceil((new Date(u.planExpiresAt).getTime() - now) / 86400000)) : null,
-        signedInDevices: (u.sessions || []).length,
-        sent: (u.outreach || []).map((o: any) => ({ template: o.template, sentAt: o.sentAt })),
-      })),
-  })
-})
+const OutreachSetting = mongoose.model(
+  'OutreachSetting',
+  new mongoose.Schema({ _id: { type: String }, enabled: { type: Boolean, default: false }, startedAt: { type: Date, default: null } }),
+)
+async function getOutreachSettings(): Promise<{ enabled: boolean; startedAt: Date | null }> {
+  const d: any = await OutreachSetting.findById('outreach').lean()
+  return { enabled: !!d?.enabled, startedAt: d?.startedAt || null }
+}
 
-// Preview (dryRun) or send. Body: { email, template: 'checkin' | 'ending', dryRun?: boolean }
-app.post('/api/admin/outreach/send', async (req, res) => {
-  if (!(await requireAdmin(req, res))) return
-  const email = String(req.body?.email || '').trim().toLowerCase()
-  const template = req.body?.template as OutreachTemplate
-  if (!email || !OUTREACH_TEMPLATES.includes(template)) return res.status(400).json({ error: 'email and template are required' })
-  const user: any = await User.findOne({ email })
-  if (!user) return res.status(404).json({ error: 'No user with that email' })
-  if (isAdminEmail(user.email)) return res.status(400).json({ error: 'Not sent: this is an admin account' })
-  if (user.razorpaySubscriptionId || !['trial', 'none'].includes(user.plan))
-    return res.status(400).json({ error: 'Not sent: this person has a paid plan' })
-  const daysLeft = user.planExpiresAt
-    ? Math.max(0, Math.ceil((new Date(user.planExpiresAt).getTime() - Date.now()) / 86400000))
-    : null
-  const mail = buildOutreach(template, { name: user.name, daysLeft })
-  if (req.body?.dryRun) return res.json({ dryRun: true, to: user.email, ...mail })
-  if ((user.outreach || []).some((o: any) => o.template === template))
-    return res.status(409).json({ error: 'Already sent this email to this person' })
-  if (!process.env.RESEND_API_KEY) return res.status(500).json({ error: 'RESEND_API_KEY is not set' })
+const daysLeftOf = (u: any) =>
+  u.planExpiresAt ? Math.max(0, Math.ceil((new Date(u.planExpiresAt).getTime() - Date.now()) / 86400000)) : null
+
+// Sends one email. The "sent" mark is written first (and removed again if the send fails), so two servers or two
+// clicks at the same moment can never send the same email twice.
+async function sendOutreach(user: any, template: OutreachTemplate): Promise<{ ok: boolean; error?: string }> {
+  if (!process.env.RESEND_API_KEY) return { ok: false, error: 'RESEND_API_KEY is not set' }
+  const claimed = await User.findOneAndUpdate(
+    { _id: user._id, outreachOptOut: { $ne: true }, 'outreach.template': { $ne: template } },
+    { $push: { outreach: { template, sentAt: new Date() } } },
+  )
+  if (!claimed) return { ok: false, error: 'Already sent, or this person opted out' }
   try {
+    const trialEnds = user.planExpiresAt
+      ? new Date(user.planExpiresAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Asia/Kolkata' })
+      : undefined
+    const mail = buildOutreach(template, { name: user.name, daysLeft: daysLeftOf(user), trialEnds })
     const { Resend } = require('resend')
     const resend = new Resend(process.env.RESEND_API_KEY)
     const out = await resend.emails.send({
@@ -1245,12 +1225,114 @@ app.post('/api/admin/outreach/send', async (req, res) => {
       text: mail.text,
     })
     if (out?.error) throw new Error(out.error.message || 'Email service refused the message')
-    await User.updateOne({ _id: user._id }, { $push: { outreach: { template, sentAt: new Date() } } })
-    res.json({ sent: true, to: user.email })
+    return { ok: true }
   } catch (err: any) {
+    await User.updateOne({ _id: user._id }, { $pull: { outreach: { template } }, $inc: { outreachFailures: 1 } })
     console.error('Outreach email failed:', err)
-    res.status(502).json({ error: 'The email could not be sent: ' + (err?.message || 'unknown error') })
+    return { ok: false, error: err?.message || 'unknown error' }
   }
+}
+
+app.get('/api/admin/outreach/users', async (req, res) => {
+  if (!(await requireAdmin(req, res))) return
+  const settings = await getOutreachSettings()
+  const users: any[] = await User.find({ plan: { $in: ['trial', 'none'] }, razorpaySubscriptionId: null })
+    .sort({ createdAt: -1 })
+    .limit(200)
+    .lean()
+  const now = new Date()
+  res.json({
+    settings,
+    users: users
+      .filter(u => !isAdminEmail(u.email))
+      .map(u => ({
+        email: u.email,
+        name: u.name || '',
+        plan: u.plan,
+        createdAt: u.createdAt,
+        planExpiresAt: u.planExpiresAt || null,
+        daysLeft: daysLeftOf(u),
+        signedInDevices: (u.sessions || []).length,
+        optOut: !!u.outreachOptOut,
+        emails: Object.fromEntries(OUTREACH_TEMPLATES.map(t => [t, outreachStatus(t, u, settings, now)])),
+      })),
+  })
 })
+
+app.post('/api/admin/outreach/settings', async (req, res) => {
+  if (!(await requireAdmin(req, res))) return
+  const enabled = !!req.body?.enabled
+  // Switching on stamps the time, so the welcome email only goes to people who sign up from now on.
+  await OutreachSetting.updateOne({ _id: 'outreach' }, { $set: { enabled, ...(enabled ? { startedAt: new Date() } : {}) } }, { upsert: true })
+  res.json(await getOutreachSettings())
+})
+
+app.post('/api/admin/outreach/optout', async (req, res) => {
+  if (!(await requireAdmin(req, res))) return
+  const email = String(req.body?.email || '').trim().toLowerCase()
+  if (!email) return res.status(400).json({ error: 'email is required' })
+  await User.updateOne({ email }, { $set: { outreachOptOut: !!req.body?.optOut } })
+  res.json({ ok: true })
+})
+
+// Preview (dryRun) or send by hand. Body: { email, template, dryRun?: boolean }
+app.post('/api/admin/outreach/send', async (req, res) => {
+  if (!(await requireAdmin(req, res))) return
+  const email = String(req.body?.email || '').trim().toLowerCase()
+  const template = req.body?.template as OutreachTemplate
+  if (!email || !OUTREACH_TEMPLATES.includes(template)) return res.status(400).json({ error: 'email and template are required' })
+  const user: any = await User.findOne({ email })
+  if (!user) return res.status(404).json({ error: 'No user with that email' })
+  if (isAdminEmail(user.email)) return res.status(400).json({ error: 'Not sent: this is an admin account' })
+  if (user.razorpaySubscriptionId || !['trial', 'none'].includes(user.plan))
+    return res.status(400).json({ error: 'Not sent: this person has a paid plan' })
+  if (req.body?.dryRun) {
+    const trialEnds = user.planExpiresAt
+      ? new Date(user.planExpiresAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Asia/Kolkata' })
+      : undefined
+    return res.json({ dryRun: true, to: user.email, ...buildOutreach(template, { name: user.name, daysLeft: daysLeftOf(user), trialEnds }) })
+  }
+  if (user.outreachOptOut) return res.status(400).json({ error: 'This person opted out' })
+  const r = await sendOutreach(user, template)
+  if (!r.ok) return res.status(r.error?.startsWith('Already') ? 409 : 502).json({ error: r.error })
+  res.json({ sent: true, to: user.email })
+})
+
+// ── Automatic sending ───────────────────────────────────────────────────────
+// Every 10 minutes: for people on an active trial with no subscription, send whichever email is due.
+// Off until switched on from the admin page. One email per person per run, and at most 20 per run.
+let outreachRunning = false
+async function runOutreachAutomation() {
+  if (outreachRunning) return
+  outreachRunning = true
+  try {
+    const settings = await getOutreachSettings()
+    if (!settings.enabled || !process.env.RESEND_API_KEY) return
+    const now = new Date()
+    const users: any[] = await User.find({
+      plan: 'trial',
+      razorpaySubscriptionId: null,
+      outreachOptOut: { $ne: true },
+      createdAt: { $gte: new Date(now.getTime() - 17 * 86400000) },
+    }).limit(500)
+    let sent = 0
+    for (const u of users) {
+      if (sent >= 20) break
+      if (isAdminEmail(u.email)) continue
+      const next = OUTREACH_TEMPLATES.find(t => outreachStatus(t, u, settings, now).state === 'due')
+      if (!next) continue
+      const r = await sendOutreach(u, next)
+      if (r.ok) sent++
+      await new Promise(r2 => setTimeout(r2, 700)) // stay under the email service's rate limit
+    }
+    if (sent) console.log(`Outreach: sent ${sent} email(s)`)
+  } catch (err) {
+    console.error('Outreach automation error:', err)
+  } finally {
+    outreachRunning = false
+  }
+}
+setTimeout(() => void runOutreachAutomation(), 60 * 1000)
+setInterval(() => void runOutreachAutomation(), 10 * 60 * 1000)
 
 app.listen(PORT, () => console.log(`🚀 Server running on port ${PORT}`))
