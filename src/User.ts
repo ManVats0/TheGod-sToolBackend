@@ -21,6 +21,8 @@ const userSchema = new mongoose.Schema({
   aiUsageToday: { type: Number, default: 0 },
   aiUsageDate: { type: String, default: null },
   // When this person last saw the "What's new" updates. Empty until their first visit after this feature.
+  // Outreach emails we sent by hand (template + when), so the same one is never sent twice.
+  outreach: { type: [{ template: String, sentAt: { type: Date, default: Date.now } }], default: [] },
   updatesSeenAt: { type: Date, default: null },
   sessions: {
     type: [
