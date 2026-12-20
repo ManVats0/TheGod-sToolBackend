@@ -22,6 +22,7 @@ import { buildOutreach, OUTREACH_TEMPLATES, OutreachTemplate, outreachStatus } f
 import { OAuth2Client } from 'google-auth-library'
 import rateLimit from 'express-rate-limit'
 import { Payment, CreditLedger } from './Payment'
+import { ownedWorkspaces, exportAccount, deleteAccount } from './account'
 import {
   creditsForAmount,
   creditRates,
@@ -542,6 +543,101 @@ app.post('/api/logout', async (req, res) => {
   if (!decoded) return res.status(401).json({ error: 'Unauthorized' })
   await User.updateOne({ _id: decoded.userId }, { $pull: { sessions: { sessionId: decoded.sessionId } } })
   res.json({ success: true })
+})
+
+
+// ── Your data: download it, or delete the account ──────────────────────────────
+const accountLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Too many attempts. Please try again in a few minutes.' },
+})
+
+// Checks it is really the account owner: password for password accounts, the typed email for Google-only ones.
+async function confirmOwner(user: any, body: any): Promise<boolean> {
+  if (user.password) return typeof body?.password === 'string' && (await bcrypt.compare(body.password, user.password))
+  return typeof body?.email === 'string' && body.email.trim().toLowerCase() === String(user.email).toLowerCase()
+}
+
+app.get('/api/account/summary', async (req, res) => {
+  const decoded = await authenticate(req)
+  if (!decoded) return res.status(401).json({ error: 'Unauthorized' })
+  const user: any = await User.findById(decoded.userId).lean()
+  if (!user) return res.status(404).json({ error: 'Account not found' })
+  const db = mongoose.connection.db
+  const owned = db ? await ownedWorkspaces(db, decoded.userId) : []
+  res.json({
+    email: user.email,
+    needsPassword: !!user.password,
+    hasSubscription: !!user.razorpaySubscriptionId,
+    credits: user.credits ?? 0,
+    blockedByTeam: owned.filter(o => o.others > 0).map(o => o.org.name || 'Team workspace'),
+  })
+})
+
+app.post('/api/account/export', accountLimiter, async (req, res) => {
+  try {
+    const decoded = await authenticate(req)
+    if (!decoded) return res.status(401).json({ error: 'Unauthorized' })
+    const user: any = await User.findById(decoded.userId)
+    const db = mongoose.connection.db
+    if (!user || !db) return res.status(404).json({ error: 'Account not found' })
+    if (!(await confirmOwner(user, req.body))) return res.status(400).json({ error: 'That did not match. Please try again.' })
+    const data = await exportAccount(db, String(user._id))
+    res.setHeader('Content-Type', 'application/json')
+    res.setHeader('Content-Disposition', 'attachment; filename="my-gods-tool-data.json"')
+    res.send(JSON.stringify(data, null, 2))
+  } catch (err) {
+    console.error('account export failed', err)
+    res.status(500).json({ error: 'Could not prepare your data. Please try again or write to contact@thegodstool.com.' })
+  }
+})
+
+app.post('/api/account/delete', accountLimiter, async (req, res) => {
+  try {
+    const decoded = await authenticate(req)
+    if (!decoded) return res.status(401).json({ error: 'Unauthorized' })
+    const user: any = await User.findById(decoded.userId)
+    const db = mongoose.connection.db
+    if (!user || !db) return res.status(404).json({ error: 'Account not found' })
+    if (req.body?.confirm !== 'DELETE') return res.status(400).json({ error: 'Type DELETE to confirm.' })
+    if (!(await confirmOwner(user, req.body))) return res.status(400).json({ error: 'That did not match. Please try again.' })
+
+    // 1. Never delete people out from under a team. They must hand over or remove everyone first.
+    const owned = await ownedWorkspaces(db, String(user._id))
+    const blocking = owned.filter(o => o.others > 0)
+    if (blocking.length)
+      return res.status(409).json({
+        error:
+          'You own a team workspace that still has other people in it. Remove them or hand the workspace over, then delete your account.',
+        teams: blocking.map(o => o.org.name || 'Team workspace'),
+      })
+
+    // 2. Stop billing first. If this fails we stop here, so nobody is charged after deleting.
+    if (user.razorpaySubscriptionId) {
+      try {
+        const sub: any = await razorpay.subscriptions.fetch(user.razorpaySubscriptionId)
+        if (!['cancelled', 'completed', 'expired'].includes(String(sub?.status))) {
+          await razorpay.subscriptions.cancel(user.razorpaySubscriptionId, false)
+        }
+      } catch (err: any) {
+        console.error('account delete: could not cancel subscription', err?.error || err)
+        return res.status(502).json({
+          error: 'We could not cancel your subscription, so nothing was deleted. Please try again, or write to contact@thegodstool.com.',
+        })
+      }
+    }
+
+    // 3. Erase.
+    const report = await deleteAccount(db, String(user._id))
+    console.log('account deleted', String(user._id), JSON.stringify(report))
+    res.json({ success: true })
+  } catch (err) {
+    console.error('account delete failed', err)
+    res.status(500).json({ error: 'Something went wrong. Nothing more will be charged. Please try again or write to contact@thegodstool.com.' })
+  }
 })
 
 app.post('/api/save-alert-email', async (req, res) => {
