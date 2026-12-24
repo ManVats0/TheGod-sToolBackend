@@ -932,7 +932,7 @@ async function applySubscriptionPayment(sub: any, rpPayment: any, forceUserId?: 
   }
   await User.updateOne(
     { _id: userId },
-    { $set: { plan: found.planKey, planExpiresAt: periodEnd, razorpaySubscriptionId: sub.id } }
+    { $set: { plan: found.planKey, planExpiresAt: periodEnd, razorpaySubscriptionId: sub.id, cancelRequestedAt: null } }
   )
 
   if (!rpPayment?.id || !(Number(rpPayment.amount) > 0)) return { payment: null }
@@ -974,6 +974,59 @@ async function handleRazorpayEvent(event: any) {
   }
   // subscription.cancelled / halted / completed need no action: access simply runs to the end of the paid period.
 }
+
+// ── Cancel my subscription ───────────────────────────────────────────────────
+// Billing stops at the end of the period already paid for. Nothing is deleted and access runs to that date.
+app.get('/api/subscription', async (req, res) => {
+  try {
+    const decoded = await authenticate(req)
+    if (!decoded) return res.status(401).json({ error: 'Unauthorized' })
+    const user: any = await User.findById(decoded.userId)
+    if (!user) return res.status(404).json({ error: 'Account not found' })
+    const paid = !!user.razorpaySubscriptionId && !['none', 'trial'].includes(String(user.plan))
+    if (!paid) return res.json({ hasSubscription: false })
+    const cancelling = !!user.cancelRequestedAt
+    res.json({
+      hasSubscription: true,
+      plan: user.plan,
+      status: cancelling ? 'cancelling' : 'active',
+      endsAt: user.planExpiresAt || null,
+    })
+  } catch (err) {
+    console.error('subscription status failed', err)
+    res.status(500).json({ error: 'Could not load your plan. Please try again.' })
+  }
+})
+
+app.post('/api/subscription/cancel', async (req, res) => {
+  try {
+    const decoded = await authenticate(req)
+    if (!decoded) return res.status(401).json({ error: 'Unauthorized' })
+    const user: any = await User.findById(decoded.userId)
+    if (!user) return res.status(404).json({ error: 'Account not found' })
+    if (req.body?.confirm !== true) return res.status(400).json({ error: 'Please confirm that you want to cancel.' })
+    if (!user.razorpaySubscriptionId || ['none', 'trial'].includes(String(user.plan)))
+      return res.status(400).json({ error: 'You have no paid plan to cancel. Credits are not a subscription and never expire.' })
+    if (user.cancelRequestedAt) return res.json({ success: true, endsAt: user.planExpiresAt || null, already: true })
+    try {
+      const sub: any = await razorpay.subscriptions.fetch(user.razorpaySubscriptionId)
+      // Only ask Razorpay when it is still running. If it is already stopped, we just record that.
+      if (!['cancelled', 'completed', 'expired'].includes(String(sub?.status))) {
+        await razorpay.subscriptions.cancel(user.razorpaySubscriptionId, true)
+      }
+    } catch (err: any) {
+      console.error('subscription cancel failed', err?.error || err)
+      return res.status(502).json({
+        error: 'We could not cancel with the payment provider, so nothing changed and you keep your plan. Please try again, or write to contact@thegodstool.com.',
+      })
+    }
+    await User.updateOne({ _id: user._id }, { $set: { cancelRequestedAt: new Date() } })
+    res.json({ success: true, endsAt: user.planExpiresAt || null })
+  } catch (err) {
+    console.error('subscription cancel crashed', err)
+    res.status(500).json({ error: 'Something went wrong and nothing changed. Please try again or write to contact@thegodstool.com.' })
+  }
+})
 
 // ── Create Razorpay subscription ────────────────────────────────────────────
 app.post('/api/subscribe', async (req, res) => {
