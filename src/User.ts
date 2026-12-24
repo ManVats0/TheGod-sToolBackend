@@ -13,6 +13,8 @@ const userSchema = new mongoose.Schema({
   plan: { type: String, enum: ['none', 'trial', 'lite', 'starter', 'pro', 'team', 'enterprise'], default: 'trial' },
   planExpiresAt: { type: Date, default: () => new Date(Date.now() + 14 * 24 * 60 * 60 * 1000) },
   razorpaySubscriptionId: { type: String, default: null },
+  // Set when the person pressed Cancel. Billing stops at the end of the paid period; access runs until then.
+  cancelRequestedAt: { type: Date, default: null },
   hasUsedTrial: { type: Boolean, default: true },
   credits: { type: Number, default: 0 },
   customCreditsINR: { type: Number, default: 0 },
