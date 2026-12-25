@@ -111,36 +111,48 @@ thegodstool.com`
 
   const d = opts.daysLeft
   const when = d != null && d <= 0 ? 'ends today' : d === 1 ? 'ends tomorrow' : d != null ? `ends in ${d} days` : 'ends soon'
+  const date = opts.trialEnds ? ` (${opts.trialEnds})` : ''
   const inner = `
 <tr><td style="${P}">
 <p style="margin:0 0 16px 0;">${hello}</p>
-<p style="margin:0 0 16px 0;">Your 14-day trial of The God's Tool ${when}. Here is what to expect.</p>
-<p style="margin:0 0 16px 0;"><strong>You will not be charged.</strong> No card was added to your account, and none is needed to continue. When the trial ends, your account moves to the free plan: 3 sources, CSV files up to 5 MB, 5,000 rows per run and 1 pipeline. Your work is kept.</p>
-<p style="margin:0 0 8px 0;font-weight:bold;">If you need more than that, you have two options:</p>
+<p style="margin:0 0 16px 0;">Your 14-day trial of The God's Tool ${when}${esc(date)}. Here is what happens, so nothing is a surprise.</p>
+<p style="margin:0 0 16px 0;"><strong>You will not be charged.</strong> No card was added and none is needed. If you do nothing, your account moves to the free plan and your work is kept.</p>
 </td></tr>
-${BOX_OPEN}<p style="margin:0 0 10px 0;"><strong style="color:#3b1d8f;">A monthly plan.</strong> See the plans on the <a href="https://thegodstool.com/pricing" style="${LINK}">pricing page</a>.</p>
-<p style="margin:0;"><strong style="color:#3b1d8f;">Custom credits, no subscription.</strong> You choose the amount, starting from a $2 top-up (about $0.03 per AI action, or Rs 2 per credit in India). Credits never expire, so one purchase covers you for as long as you need it. You can top up from the Billing page after you sign in.</p>${BOX_CLOSE}
-<tr><td style="padding:18px 28px 6px 28px;font-size:15px;line-height:1.6;"><p style="margin:0 0 12px 0;">Need a larger amount of credits at a better rate? Reply to this email with how much you expect to use and we will send you a price.</p>
-<p style="margin:0;">To check how reliable the tool is before you decide, our test results are public, including the failures we found and fixed and the limits that remain.</p></td></tr>
-<tr><td align="center" style="padding:20px 28px 6px 28px;">${btn('https://thegodstool.com/accuracy', 'See our test results')}</td></tr>`
+${BOX_OPEN}<p style="margin:0 0 6px 0;"><strong style="color:#3b1d8f;">You keep</strong></p>
+<p style="margin:0 0 12px 0;">Your sources and pipelines, CSV files and Google Sheets, up to 5,000 rows a run, and the free try-and-clean tools.</p>
+<p style="margin:0 0 6px 0;"><strong style="color:#3b1d8f;">What changes until you pick a plan</strong></p>
+<p style="margin:0;">Databases, schedules and email alerts, PDF to data, the daily AI actions, and the facts worked out from each cleaned file.</p>${BOX_CLOSE}
+<tr><td style="padding:18px 28px 6px 28px;font-size:15px;line-height:1.6;color:#4a4560;">
+<p style="margin:0 0 8px 0;font-weight:bold;">If you want to carry on, pick what matches how you work:</p>
+<p style="margin:0 0 10px 0;"><strong>Now and then.</strong> Credits, no subscription. A $2 top-up is over 60 AI actions (about $0.03 each, or Rs 2 per credit in India), and credits never expire. Credits pay for AI actions only, so they do not bring back databases, schedules or PDF to data.</p>
+<p style="margin:0 0 10px 0;"><strong>Every week or month.</strong> A plan from $19 a month brings everything back: every source, schedules, alerts, and the facts from each cleaned file. See the <a href="https://thegodstool.com/pricing" style="${LINK}">pricing page</a>. Paid plans have a 14-day money-back guarantee.</p>
+<p style="margin:0 0 10px 0;"><strong>Not sure yet.</strong> That is fine. The free plan stays, and you can come back whenever the work does.</p>
+<p style="margin:0;">If something stopped you from getting value in these 14 days, just reply and tell us. A real person reads it, and we would rather fix it than lose you.</p></td></tr>
+<tr><td align="center" style="padding:20px 28px 6px 28px;">${btn('https://thegodstool.com/pricing', 'See plans and credits')}</td></tr>
+<tr><td style="padding:6px 28px 6px 28px;font-size:14px;line-height:1.6;color:#4a4560;"><p style="margin:0;">Want to check how reliable the tool is first? Our test results are public, including the failures we found and the limits that remain: <a href="https://thegodstool.com/accuracy" style="${LINK}">thegodstool.com/accuracy</a>.</p></td></tr>`
   const text = `${helloText}
 
-Your 14-day trial of The God's Tool ${when}. Here is what to expect.
+Your 14-day trial of The God's Tool ${when}${date}. Here is what happens, so nothing is a surprise.
 
-You will not be charged. No card was added to your account, and none is needed to continue. When the trial ends, your account moves to the free plan: 3 sources, CSV files up to 5 MB, 5,000 rows per run and 1 pipeline. Your work is kept.
+You will not be charged. No card was added and none is needed. If you do nothing, your account moves to the free plan and your work is kept.
 
-If you need more than that, you have two options:
-1. A monthly plan: https://thegodstool.com/pricing
-2. Custom credits, no subscription. You choose the amount, starting from a $2 top-up (about $0.03 per AI action, or Rs 2 per credit in India). Credits never expire, so one purchase covers you for as long as you need it. Top up from the Billing page after you sign in.
+You keep: your sources and pipelines, CSV files and Google Sheets, up to 5,000 rows a run, and the free try-and-clean tools.
 
-Need a larger amount of credits at a better rate? Reply with how much you expect to use and we will send you a price.
+What changes until you pick a plan: databases, schedules and email alerts, PDF to data, the daily AI actions, and the facts worked out from each cleaned file.
 
-Our test results are public, including the failures we found and fixed and the limits that remain: https://thegodstool.com/accuracy
+If you want to carry on, pick what matches how you work:
+- Now and then: credits, no subscription. A $2 top-up is over 60 AI actions (about $0.03 each, or Rs 2 per credit in India), and credits never expire. Credits pay for AI actions only, so they do not bring back databases, schedules or PDF to data.
+- Every week or month: a plan from $19 a month brings everything back. Paid plans have a 14-day money-back guarantee. https://thegodstool.com/pricing
+- Not sure yet: that is fine. The free plan stays, and you can come back whenever the work does.
+
+If something stopped you from getting value in these 14 days, just reply and tell us. A real person reads it, and we would rather fix it than lose you.
+
+Our test results are public, including the failures we found and the limits that remain: https://thegodstool.com/accuracy
 
 Kind regards,
 The God's Tool Team
 thegodstool.com`
-  return { subject: "Your The God's Tool trial ends soon: what happens next", html: shell('Trial ending', inner), text }
+  return { subject: d != null && d >= 0 && d <= 3 ? `Your trial ends ${d === 0 ? 'today' : d === 1 ? 'tomorrow' : `in ${d} days`}: what you keep and what changes` : "Your The God's Tool trial ends soon: what you keep and what changes", html: shell('Trial ending', inner), text }
 }
 
 
