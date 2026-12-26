@@ -124,6 +124,9 @@ export async function deleteAccount(db: Db, userId: string): Promise<DeleteRepor
   add('google_sessions', (await db.collection('google_sessions').deleteMany(mine)).deletedCount)
   if (byOrg) {
     add('role_definitions', (await db.collection('role_definitions').deleteMany(byOrg)).deletedCount)
+    add('org_keys', (await db.collection('org_keys').deleteMany(byOrg)).deletedCount)
+    add('audit_heads', (await db.collection('audit_heads').deleteMany({ _id: { $in: orgIds.map(String) } } as any)).deletedCount)
+    add('audit_chain_claims', (await db.collection('audit_chain_claims').deleteMany(byOrg)).deletedCount)
     add('org_invites', (await db.collection('org_invites').deleteMany(byOrg)).deletedCount)
     add('org_members_owned', (await db.collection('org_members').deleteMany(byOrg)).deletedCount)
     add('organizations', (await db.collection('organizations').deleteMany({ _id: { $in: orgIds } })).deletedCount)
