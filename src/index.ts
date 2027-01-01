@@ -415,12 +415,16 @@ app.post('/api/google', async (req, res) => {
 
     const { token, error } = await issueSessionAndToken(user, req.headers['user-agent'] || 'Unknown device')
     if (error) return res.status(429).json({ error })
-    res.json({ token, email: user.email })
+    res.json({ token, email: user.email, isNew: isBrandNewUser(user) })
   } catch (err) {
     console.error('🔴 Google route error:', err)
     res.status(500).json({ error: 'Server error' })
   }
 })
+
+
+// True only for an account made in the last two minutes. The website uses it to count a Google sign up once for ad measurement.
+const isBrandNewUser = (u: any) => !!u?.createdAt && Date.now() - new Date(u.createdAt).getTime() < 2 * 60 * 1000
 
 // ── Google OAuth Redirect Fallback (used when popup/FedCM fails) ───────────
 app.get('/api/google/callback', async (req, res) => {
@@ -458,7 +462,7 @@ app.get('/api/google/callback', async (req, res) => {
       return res.redirect(`${process.env.FRONTEND_URL}/?googleError=${encodeURIComponent(error)}`)
     }
 
-    res.redirect(`${process.env.FRONTEND_URL}/auth/callback?token=${token}&email=${encodeURIComponent(user.email)}`)
+    res.redirect(`${process.env.FRONTEND_URL}/auth/callback?token=${token}&email=${encodeURIComponent(user.email)}${isBrandNewUser(user) ? '&new=1' : ''}`)
   } catch (err) {
     console.error('🔴 Google OAuth callback error:', err)
     res.redirect(`${process.env.FRONTEND_URL}/?googleError=server_error`)
